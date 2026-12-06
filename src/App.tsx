@@ -53,6 +53,7 @@ import {
   type GitHubUser,
   type ToolStep,
 } from "./githubAgent";
+import { parseJsonResponse } from "./safeJson";
 
 type Message = {
   id: string;
@@ -192,7 +193,9 @@ export default function App() {
   });
 
   // GitHub OAuth & Agent state (sessionToken kept strictly in React memory)
-  const [githubConfigured, setGithubConfigured] = useState(true);
+  const [githubConfigured, setGithubConfigured] = useState(false);
+  const [githubOAuthSource, setGithubOAuthSource] = useState<"env" | "vault" | "none">("none");
+  const [githubClientIdMasked, setGithubClientIdMasked] = useState("");
   const [callbackUrl, setCallbackUrl] = useState(() => `${window.location.origin}/auth/github/callback`);
   const [githubToken, setGithubToken] = useState<string | null>(null);
   const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
@@ -270,7 +273,7 @@ export default function App() {
       if (connMode) params.set("mode", connMode);
       if (provider) params.set("provider", provider);
       const res = await fetch(`/api/ai/models?${params.toString()}`);
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) {
         throw new Error(data?.error || "Could not load models.");
       }
@@ -309,7 +312,7 @@ export default function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    const data = await res.json();
+    const data = await parseJsonResponse(res);
     if (!res.ok) {
       throw new Error(data?.error || "Could not update settings.");
     }
@@ -327,7 +330,7 @@ export default function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target, secret }),
     });
-    const data = await res.json();
+    const data = await parseJsonResponse(res);
     if (!res.ok) {
       throw new Error(data?.error || "Could not save secret.");
     }
@@ -342,7 +345,7 @@ export default function App() {
     const res = await fetch(`/api/ai/secrets/${encodeURIComponent(target)}`, {
       method: "DELETE",
     });
-    const data = await res.json();
+    const data = await parseJsonResponse(res);
     if (!res.ok) {
       throw new Error(data?.error || "Could not clear secret.");
     }
@@ -354,7 +357,7 @@ export default function App() {
 
   async function resetAiUsage() {
     const res = await fetch("/api/ai/usage/reset", { method: "POST" });
-    const data = await res.json();
+    const data = await parseJsonResponse(res);
     if (res.ok && data.usage) {
       setAiUsage(data.usage);
     }
@@ -363,7 +366,7 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     fetch("/api/ai/config")
-      .then(r => r.json())
+      .then(r => parseJsonResponse(r))
       .then(data => {
         if (!alive || !data?.config) return;
         const cfg: PublicAiConfig = data.config;
@@ -384,10 +387,12 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     fetch("/api/github/auth/status")
-      .then(r => r.json())
+      .then(r => parseJsonResponse(r))
       .then(data => {
         if (!alive) return;
         setGithubConfigured(Boolean(data?.configured));
+        if (data?.oauthSource) setGithubOAuthSource(data.oauthSource);
+        setGithubClientIdMasked(typeof data?.clientIdMasked === "string" ? data.clientIdMasked : "");
         if (typeof data?.callbackUrl === "string") setCallbackUrl(data.callbackUrl);
       })
       .catch(() => {});
@@ -407,7 +412,7 @@ export default function App() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ handoffCode: event.data.handoffCode }),
           });
-          const data = await res.json();
+          const data = await parseJsonResponse(res);
           if (!res.ok) throw new Error(data?.error || "Failed to finalize GitHub authorization.");
           setGithubToken(data.sessionToken);
           setGithubUser(data.user);
@@ -491,7 +496,7 @@ export default function App() {
             headers: { "Content-Type": "application/pdf" },
             body: buf,
           });
-          const data = await res.json();
+          const data = await parseJsonResponse(res);
           if (!res.ok) throw new Error(data?.error || `Failed to read ${file.name}`);
           added.push({
             id: crypto.randomUUID(),
@@ -556,15 +561,71 @@ export default function App() {
     setExpandedAttachmentIds(prev => ({ ...prev, [id]: !prev[id] }));
   }
 
+  async function saveGitHubOAuthConfig(clientId: string, clientSecret: string) {
+    setGithubAuthError("");
+    const res = await fetch("/api/github/auth/oauth-config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId, clientSecret }),
+    });
+    const data = await parseJsonResponse(res);
+    if (!res.ok) {
+      throw new Error(data?.error || "Could not save GitHub OAuth credentials.");
+    }
+    setGithubConfigured(Boolean(data.configured));
+    if (data.oauthSource) setGithubOAuthSource(data.oauthSource);
+    setGithubClientIdMasked(typeof data.clientIdMasked === "string" ? data.clientIdMasked : "");
+    if (typeof data.callbackUrl === "string") setCallbackUrl(data.callbackUrl);
+  }
+
+  async function clearGitHubOAuthConfig() {
+    setGithubAuthError("");
+    const res = await fetch("/api/github/auth/oauth-config", { method: "DELETE" });
+    const data = await parseJsonResponse(res);
+    if (!res.ok) {
+      throw new Error(data?.error || "Could not clear GitHub OAuth credentials.");
+    }
+    setGithubConfigured(Boolean(data.configured));
+    if (data.oauthSource) setGithubOAuthSource(data.oauthSource);
+    setGithubClientIdMasked(typeof data.clientIdMasked === "string" ? data.clientIdMasked : "");
+  }
+
+  async function connectGitHubWithToken(token: string) {
+    setGithubAuthError("");
+    setConnectingGitHub(true);
+    try {
+      const res = await fetch("/api/github/auth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to connect with GitHub Personal Access Token.");
+      }
+      setGithubToken(data.sessionToken);
+      setGithubUser(data.user);
+      setGithubScope(data.scope);
+      setGithubPluginEnabled(true);
+      setGithubAuthError("");
+      setError("");
+    } catch (e: any) {
+      setGithubAuthError(e?.message || "Failed to connect with GitHub token.");
+      throw e;
+    } finally {
+      setConnectingGitHub(false);
+    }
+  }
+
   async function connectGitHub() {
     setGithubAuthError("");
     setConnectingGitHub(true);
     try {
       const res = await fetch("/api/github/auth/url");
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok || !data?.url) {
         if (data?.callbackUrl) setCallbackUrl(data.callbackUrl);
-        setGithubConfigured(Boolean(data?.configured));
+        if (typeof data?.configured === "boolean") setGithubConfigured(data.configured);
         setGithubModalOpen(true);
         throw new Error(data?.error || "Could not start GitHub authorization.");
       }
@@ -626,7 +687,7 @@ export default function App() {
     });
 
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
+      const errData = await parseJsonResponse(res).catch((e: any) => ({ error: e?.message }));
       throw new Error(errData?.error || `Request failed (${res.status})`);
     }
 
@@ -821,7 +882,7 @@ export default function App() {
         let nudges = 0;
 
         let accumulatedAgentReasoning = "";
-        for (let turn = 0; turn < 14; turn++) {
+        for (let turn = 0; turn < 60; turn++) {
           if (controller.signal.aborted) break;
           const turnStartReasoning = accumulatedAgentReasoning;
           const { text: rawTurn, reasoning: turnReasoning } = await streamModelResponse(
@@ -1558,6 +1619,8 @@ export default function App() {
         open={githubModalOpen}
         onClose={() => setGithubModalOpen(false)}
         configured={githubConfigured}
+        oauthSource={githubOAuthSource}
+        clientIdMasked={githubClientIdMasked}
         callbackUrl={callbackUrl}
         githubUser={githubUser}
         githubScope={githubScope}
@@ -1565,6 +1628,9 @@ export default function App() {
         activeRepo={activeRepo}
         onSelectRepo={repo => setActiveRepo(repo)}
         onConnect={connectGitHub}
+        onConnectWithToken={connectGitHubWithToken}
+        onSaveOAuthConfig={saveGitHubOAuthConfig}
+        onClearOAuthConfig={clearGitHubOAuthConfig}
         onDisconnect={disconnectGitHub}
         connecting={connectingGitHub}
         authError={githubAuthError}

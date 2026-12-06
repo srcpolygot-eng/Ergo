@@ -1,3 +1,5 @@
+import { parseJsonResponse } from "./safeJson";
+
 export type GitHubUser = {
   id: number;
   login: string;
@@ -194,7 +196,7 @@ async function apiJson(sessionToken: string | null, url: string, init: RequestIn
     headers.set("Content-Type", "application/json");
   }
   const res = await fetch(url, { ...init, headers });
-  const data = await res.json().catch(() => ({}));
+  const data = await parseJsonResponse(res);
   if (!res.ok) {
     throw new Error(data?.error || `Request failed (${res.status})`);
   }

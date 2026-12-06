@@ -15,7 +15,7 @@ import {
   MAX_API_KEY_RPM,
   type ApiProvider,
   type ConnectionMode,
-} from "./server/aiEngine";
+} from "./server/aiEngine.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 3000;
@@ -62,18 +62,25 @@ function pruneExpired() {
   }
 }
 
-function getAppUrl(): string {
+function getAppUrl(req?: Request): string {
   const raw = process.env.APP_URL?.trim();
   if (raw) return raw.replace(/\/+$/, "");
+  if (req) {
+    const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+    const xfHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+    const host = xfHost || req.get("host") || "";
+    const proto = xfProto || req.protocol || "http";
+    if (host) return `${proto}://${host}`.replace(/\/+$/, "");
+  }
   return `http://localhost:${PORT}`;
 }
 
-function getCallbackUrl(): string {
-  return `${getAppUrl()}/auth/github/callback`;
+function getCallbackUrl(req?: Request): string {
+  return `${getAppUrl(req)}/auth/github/callback`;
 }
 
 function isOAuthConfigured(): boolean {
-  return Boolean(process.env.GITHUB_CLIENT_ID?.trim() && process.env.GITHUB_CLIENT_SECRET?.trim());
+  return aiVault.getGitHubOAuthConfig().configured;
 }
 
 function validateSlug(value: unknown): string | null {
@@ -161,7 +168,7 @@ async function githubFetch(accessToken: string, apiPath: string, init: RequestIn
   } catch {
     data = { message: text };
   }
-  return { ok: response.ok, status: response.status, data };
+  return { ok: response.ok, status: response.status, data, headers: response.headers };
 }
 
 type AuthenticatedRequest = Request & { githubSession?: SessionRecord; sessionToken?: string };
@@ -192,36 +199,102 @@ async function startServer() {
     const auth = req.headers.authorization;
     const token = auth?.startsWith("Bearer ") ? auth.slice("Bearer ".length).trim() : "";
     const session = token ? sessions.get(token) : undefined;
+    const oauthCfg = aiVault.getGitHubOAuthConfig();
     res.json({
-      configured: isOAuthConfigured(),
-      callbackUrl: getCallbackUrl(),
+      configured: oauthCfg.configured,
+      oauthSource: oauthCfg.source,
+      clientIdMasked: oauthCfg.clientIdMasked,
+      callbackUrl: getCallbackUrl(req),
       connected: Boolean(session),
       user: session ? session.user : null,
       scope: session ? session.scope : null,
     });
   });
 
-  app.get("/api/github/auth/url", (_req: Request, res: Response) => {
+  app.post("/api/github/auth/oauth-config", (req: Request, res: Response) => {
+    const clientId = typeof req.body?.clientId === "string" ? req.body.clientId.trim() : "";
+    const clientSecret = typeof req.body?.clientSecret === "string" ? req.body.clientSecret.trim() : "";
+    if (!clientId || !clientSecret || clientId.length > 200 || clientSecret.length > 400) {
+      res.status(400).json({ error: "Enter both your GitHub OAuth Client ID and Client Secret." });
+      return;
+    }
+    const updated = aiVault.setGitHubOAuthConfig(clientId, clientSecret);
+    res.json({
+      configured: updated.configured,
+      oauthSource: updated.source,
+      clientIdMasked: updated.clientIdMasked,
+      callbackUrl: getCallbackUrl(req),
+    });
+  });
+
+  app.delete("/api/github/auth/oauth-config", (req: Request, res: Response) => {
+    const updated = aiVault.clearGitHubOAuthConfig();
+    res.json({
+      configured: updated.configured,
+      oauthSource: updated.source,
+      clientIdMasked: updated.clientIdMasked,
+      callbackUrl: getCallbackUrl(req),
+    });
+  });
+
+  app.post("/api/github/auth/token", async (req: Request, res: Response) => {
+    const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
+    if (!token || token.length > 500) {
+      res.status(400).json({ error: "Paste a valid GitHub Personal Access Token." });
+      return;
+    }
+    try {
+      const userResult = await githubFetch(token, "/user");
+      if (!userResult.ok || !userResult.data?.login) {
+        res.status(401).json({
+          error: userResult.data?.message || "GitHub rejected that Personal Access Token.",
+        });
+        return;
+      }
+      const sessionToken = crypto.randomBytes(32).toString("hex");
+      const rawScopes = userResult.headers.get("x-oauth-scopes") || "";
+      const scope = rawScopes.trim() || "token (fine-grained or repo)";
+      const user: GitHubUser = {
+        id: userResult.data.id,
+        login: userResult.data.login,
+        name: userResult.data.name ?? null,
+        avatar_url: userResult.data.avatar_url,
+        html_url: userResult.data.html_url,
+      };
+      sessions.set(sessionToken, {
+        accessToken: token,
+        scope,
+        user,
+        createdAt: Date.now(),
+      });
+      res.json({ sessionToken, user, scope });
+    } catch (e: any) {
+      res.status(502).json({ error: e?.message || "Failed to verify GitHub token." });
+    }
+  });
+
+  app.get("/api/github/auth/url", (req: Request, res: Response) => {
     pruneExpired();
-    if (!isOAuthConfigured()) {
+    const oauthCfg = aiVault.getGitHubOAuthConfig();
+    const callbackUrl = getCallbackUrl(req);
+    if (!oauthCfg.configured) {
       res.status(503).json({
         configured: false,
-        callbackUrl: getCallbackUrl(),
-        error: "GitHub OAuth is not configured yet. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in environment secrets.",
+        callbackUrl,
+        error: "GitHub OAuth is not configured yet. Enter your Client ID & Client Secret below, or connect with a Personal Access Token.",
       });
       return;
     }
 
     const state = crypto.randomBytes(24).toString("hex");
-    const redirectUri = getCallbackUrl();
     pendingStates.set(state, {
-      redirectUri,
+      redirectUri: callbackUrl,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
     const params = new URLSearchParams({
-      client_id: process.env.GITHUB_CLIENT_ID!.trim(),
-      redirect_uri: redirectUri,
+      client_id: oauthCfg.clientId,
+      redirect_uri: callbackUrl,
       scope: GITHUB_SCOPES,
       state,
     });
@@ -262,12 +335,13 @@ async function startServer() {
       return;
     }
 
-    if (!isOAuthConfigured()) {
+    const oauthCfg = aiVault.getGitHubOAuthConfig();
+    if (!oauthCfg.configured) {
       res.status(503).send(
         renderPopupResultPage(
           { type: "GITHUB_OAUTH_ERROR", error: "GitHub OAuth credentials are not configured on the server." },
           "Server Not Configured",
-          "Please configure GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET."
+          "Please save your GitHub OAuth Client ID and Client Secret in the GitHub panel."
         )
       );
       return;
@@ -282,16 +356,25 @@ async function startServer() {
           "User-Agent": "Ergo-Harness",
         },
         body: JSON.stringify({
-          client_id: process.env.GITHUB_CLIENT_ID!.trim(),
-          client_secret: process.env.GITHUB_CLIENT_SECRET!.trim(),
+          client_id: oauthCfg.clientId,
+          client_secret: oauthCfg.clientSecret,
           code,
           redirect_uri: pending.redirectUri,
         }),
       });
 
-      const tokenData: any = await tokenResponse.json();
+      const tokenRawText = await tokenResponse.text();
+      let tokenData: any = null;
+      try {
+        tokenData = tokenRawText ? JSON.parse(tokenRawText) : null;
+      } catch {
+        tokenData = null;
+      }
       if (!tokenResponse.ok || !tokenData?.access_token) {
-        const message = tokenData?.error_description || tokenData?.error || "Failed to obtain GitHub access token.";
+        const message =
+          tokenData?.error_description ||
+          tokenData?.error ||
+          `Failed to obtain GitHub access token (HTTP ${tokenResponse.status}).`;
         res.status(400).send(
           renderPopupResultPage(
             { type: "GITHUB_OAUTH_ERROR", error: message },
@@ -1575,6 +1658,10 @@ async function startServer() {
 
   app.post("/api/ai/chat", async (req: Request, res: Response) => {
     await handleChatStreamRequest(req, res, validatePublicHttpUrl);
+  });
+
+  app.use("/api", (_req: Request, res: Response) => {
+    res.status(404).json({ error: "API route not found." });
   });
 
   // --- Vite Dev Middleware / Static Production Assets ---

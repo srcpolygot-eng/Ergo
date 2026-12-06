@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, GitBranch, GitMerge, GitPullRequest, Github, Lock, LogOut, RefreshCw, Search, X } from "lucide-react";
+import { Check, Copy, ExternalLink, GitBranch, GitMerge, GitPullRequest, Github, KeyRound, Lock, LogOut, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import type { GitHubBranch, GitHubPull, GitHubRepo, GitHubUser } from "./githubAgent";
+import { parseJsonResponse } from "./safeJson";
 
 type Props = {
   open: boolean;
   onClose: () => void;
   configured: boolean;
+  oauthSource: "env" | "vault" | "none";
+  clientIdMasked: string;
   callbackUrl: string;
   githubUser: GitHubUser | null;
   githubScope: string | null;
@@ -13,6 +16,9 @@ type Props = {
   activeRepo: GitHubRepo | null;
   onSelectRepo: (repo: GitHubRepo | null) => void;
   onConnect: () => void;
+  onConnectWithToken: (token: string) => Promise<void>;
+  onSaveOAuthConfig: (clientId: string, clientSecret: string) => Promise<void>;
+  onClearOAuthConfig: () => Promise<void>;
   onDisconnect: () => void;
   connecting: boolean;
   authError: string;
@@ -22,6 +28,8 @@ export default function GitHubModal({
   open,
   onClose,
   configured,
+  oauthSource,
+  clientIdMasked,
   callbackUrl,
   githubUser,
   githubScope,
@@ -29,6 +37,9 @@ export default function GitHubModal({
   activeRepo,
   onSelectRepo,
   onConnect,
+  onConnectWithToken,
+  onSaveOAuthConfig,
+  onClearOAuthConfig,
   onDisconnect,
   connecting,
   authError,
@@ -42,7 +53,13 @@ export default function GitHubModal({
   const [copiedCallback, setCopiedCallback] = useState(false);
   const [tab, setTab] = useState<"repos" | "branches" | "pulls">("repos");
   const [panelError, setPanelError] = useState("");
+  const [panelSuccess, setPanelSuccess] = useState("");
   const [mergingPr, setMergingPr] = useState<number | null>(null);
+  const [connectMethod, setConnectMethod] = useState<"oauth" | "token">("oauth");
+  const [clientIdInput, setClientIdInput] = useState("");
+  const [clientSecretInput, setClientSecretInput] = useState("");
+  const [patInput, setPatInput] = useState("");
+  const [savingConfig, setSavingConfig] = useState(false);
 
   useEffect(() => {
     if (!open || !sessionToken) return;
@@ -66,7 +83,7 @@ export default function GitHubModal({
       const res = await fetch("/api/github/repos?per_page=50&sort=updated", {
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) throw new Error(data?.error || "Failed to load repositories.");
       setRepos(Array.isArray(data.repos) ? data.repos : []);
     } catch (e: any) {
@@ -89,8 +106,8 @@ export default function GitHubModal({
           headers: { Authorization: `Bearer ${sessionToken}` },
         }),
       ]);
-      const bData = await bRes.json();
-      const pData = await pRes.json();
+      const bData = await parseJsonResponse(bRes);
+      const pData = await parseJsonResponse(pRes);
       if (bRes.ok) setBranches(Array.isArray(bData.branches) ? bData.branches : []);
       if (pRes.ok) setPulls(Array.isArray(pData.pulls) ? pData.pulls : []);
     } catch (e: any) {
@@ -116,7 +133,7 @@ export default function GitHubModal({
           body: JSON.stringify({ mergeMethod: "merge" }),
         }
       );
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) throw new Error(data?.error || "Failed to merge pull request.");
       await loadRepoDetails(activeRepo);
     } catch (e: any) {
@@ -162,6 +179,12 @@ export default function GitHubModal({
               <button onClick={() => setPanelError("")} aria-label="Dismiss error"><X size={14} /></button>
             </div>
           )}
+          {panelSuccess && (
+            <div className="settings-success-banner">
+              <Check size={14} />
+              <span>{panelSuccess}</span>
+            </div>
+          )}
 
           {!githubUser ? (
             <div className="gh-connect-box">
@@ -173,33 +196,170 @@ export default function GitHubModal({
                 </p>
               </div>
 
-              {!configured && (
-                <div className="gh-setup-note">
-                  <strong>OAuth App Configuration Needed</strong>
-                  <p>
-                    Create a GitHub OAuth App at <code>github.com/settings/developers</code>, set{" "}
-                    <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> in environment secrets, and
-                    register this callback URL:
-                  </p>
-                  <div className="callback-copy-row">
-                    <code>{callbackUrl}</code>
-                    <button type="button" className="mini-btn" onClick={copyCallback}>
-                      {copiedCallback ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedCallback ? "Copied" : "Copy"}
+              <div className="gh-tabs">
+                <button
+                  type="button"
+                  className={connectMethod === "oauth" ? "active" : ""}
+                  onClick={() => { setConnectMethod("oauth"); setPanelError(""); }}
+                >
+                  <Github size={14} /> GitHub OAuth App
+                </button>
+                <button
+                  type="button"
+                  className={connectMethod === "token" ? "active" : ""}
+                  onClick={() => { setConnectMethod("token"); setPanelError(""); }}
+                >
+                  <KeyRound size={14} /> Personal Access Token
+                </button>
+              </div>
+
+              {connectMethod === "oauth" ? (
+                <>
+                  <div className="gh-setup-note">
+                    <div className="secret-vault-head" style={{ marginBottom: 6 }}>
+                      <div>
+                        <strong>
+                          {configured
+                            ? `OAuth Ready (${oauthSource === "env" ? "env" : `Client ID ${clientIdMasked}`})`
+                            : "OAuth App Setup"}
+                        </strong>
+                        <span>
+                          Register this Authorization Callback URL in your GitHub OAuth App settings:
+                        </span>
+                      </div>
+                      {configured && oauthSource === "vault" && (
+                        <button
+                          type="button"
+                          className="gh-disconnect-btn"
+                          onClick={async () => {
+                            setSavingConfig(true);
+                            setPanelError("");
+                            setPanelSuccess("");
+                            try {
+                              await onClearOAuthConfig();
+                              setPanelSuccess("Saved GitHub OAuth credentials cleared.");
+                            } catch (e: any) {
+                              setPanelError(e?.message || "Failed to clear credentials.");
+                            } finally {
+                              setSavingConfig(false);
+                            }
+                          }}
+                          disabled={savingConfig}
+                        >
+                          <Trash2 size={13} /> Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="callback-copy-row">
+                      <code>{callbackUrl}</code>
+                      <button type="button" className="mini-btn" onClick={copyCallback}>
+                        {copiedCallback ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedCallback ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+
+                    {!configured && (
+                      <div className="acp-form" style={{ marginTop: 10 }}>
+                        <div className="field-grid-2">
+                          <div className="field-block">
+                            <label htmlFor="gh-client-id">Client ID</label>
+                            <input
+                              id="gh-client-id"
+                              type="text"
+                              value={clientIdInput}
+                              onChange={e => setClientIdInput(e.target.value)}
+                              placeholder="Ov23li..."
+                              autoComplete="off"
+                            />
+                          </div>
+                          <div className="field-block">
+                            <label htmlFor="gh-client-secret">Client Secret</label>
+                            <input
+                              id="gh-client-secret"
+                              type="password"
+                              value={clientSecretInput}
+                              onChange={e => setClientSecretInput(e.target.value)}
+                              placeholder="GitHub OAuth Client Secret"
+                              autoComplete="off"
+                            />
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          style={{ alignSelf: "flex-start" }}
+                          disabled={savingConfig || !clientIdInput.trim() || !clientSecretInput.trim()}
+                          onClick={async () => {
+                            setSavingConfig(true);
+                            setPanelError("");
+                            setPanelSuccess("");
+                            try {
+                              await onSaveOAuthConfig(clientIdInput.trim(), clientSecretInput.trim());
+                              setClientIdInput("");
+                              setClientSecretInput("");
+                              setPanelSuccess("OAuth Client ID & Secret saved encrypted on server. Click Connect GitHub Account below.");
+                            } catch (e: any) {
+                              setPanelError(e?.message || "Could not save GitHub OAuth credentials.");
+                            } finally {
+                              setSavingConfig(false);
+                            }
+                          }}
+                        >
+                          <ShieldCheck size={13} /> Save OAuth App Credentials
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="gh-primary-btn"
+                    onClick={onConnect}
+                    disabled={connecting || !configured}
+                  >
+                    <Github size={17} />
+                    {connecting ? "Waiting for GitHub..." : "Connect GitHub Account"}
+                  </button>
+                </>
+              ) : (
+                <div className="secret-vault-box">
+                  <div className="secret-vault-head">
+                    <div>
+                      <strong>Connect with GitHub Personal Access Token</strong>
+                      <span>
+                        Use a classic or fine-grained token with <code>repo</code> / <code>read:user</code> access. Held in memory for this session only.
+                      </span>
+                    </div>
+                  </div>
+                  <div className="field-inline">
+                    <input
+                      type="password"
+                      value={patInput}
+                      onChange={e => setPatInput(e.target.value)}
+                      placeholder="ghp_... or github_pat_..."
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      className="gh-primary-btn compact"
+                      disabled={connecting || !patInput.trim()}
+                      onClick={async () => {
+                        setPanelError("");
+                        setPanelSuccess("");
+                        try {
+                          await onConnectWithToken(patInput.trim());
+                          setPatInput("");
+                        } catch (e: any) {
+                          setPanelError(e?.message || "Could not verify token.");
+                        }
+                      }}
+                    >
+                      <KeyRound size={14} />
+                      {connecting ? "Verifying..." : "Connect Token"}
                     </button>
                   </div>
                 </div>
               )}
-
-              <button
-                type="button"
-                className="gh-primary-btn"
-                onClick={onConnect}
-                disabled={connecting}
-              >
-                <Github size={17} />
-                {connecting ? "Waiting for GitHub..." : "Connect GitHub Account"}
-              </button>
             </div>
           ) : (
             <>

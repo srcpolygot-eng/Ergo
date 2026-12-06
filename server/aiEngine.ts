@@ -79,6 +79,10 @@ type StoredVaultData = {
   };
   modelSettings: ModelSettings;
   acpSettings: AcpSettings;
+  githubOAuth?: {
+    clientId: string;
+    clientSecret: string;
+  };
 };
 
 type ChatMessageInput = {
@@ -126,6 +130,10 @@ function defaultVaultData(): StoredVaultData {
       protocol: "jsonrpc",
       agentId: "default",
       modelId: "",
+    },
+    githubOAuth: {
+      clientId: "",
+      clientSecret: "",
     },
   };
 }
@@ -175,6 +183,10 @@ function decryptVault(raw: string): StoredVaultData | null {
       rawSecrets: { ...def.rawSecrets, ...(data.rawSecrets || {}) },
       modelSettings: clampModelSettings({ ...def.modelSettings, ...(data.modelSettings || {}) }, data.connectionMode || def.connectionMode),
       acpSettings: { ...def.acpSettings, ...(data.acpSettings || {}) },
+      githubOAuth: {
+        clientId: typeof data.githubOAuth?.clientId === "string" ? data.githubOAuth.clientId : "",
+        clientSecret: typeof data.githubOAuth?.clientSecret === "string" ? data.githubOAuth.clientSecret : "",
+      },
     };
   } catch {
     return null;
@@ -343,6 +355,59 @@ class AiVaultStore {
     this.data.rawSecrets[target] = "";
     this.saveToDisk();
     return this.getPublic();
+  }
+
+  getGitHubOAuthConfig(): {
+    clientId: string;
+    clientSecret: string;
+    source: "env" | "vault" | "none";
+    configured: boolean;
+    clientIdMasked: string;
+  } {
+    const envId = process.env.GITHUB_CLIENT_ID?.trim() || "";
+    const envSecret = process.env.GITHUB_CLIENT_SECRET?.trim() || "";
+    if (envId && envSecret) {
+      return {
+        clientId: envId,
+        clientSecret: envSecret,
+        source: "env",
+        configured: true,
+        clientIdMasked: maskSecret(envId),
+      };
+    }
+    const vaultId = this.data.githubOAuth?.clientId?.trim() || "";
+    const vaultSecret = this.data.githubOAuth?.clientSecret?.trim() || "";
+    if (vaultId && vaultSecret) {
+      return {
+        clientId: vaultId,
+        clientSecret: vaultSecret,
+        source: "vault",
+        configured: true,
+        clientIdMasked: maskSecret(vaultId),
+      };
+    }
+    return {
+      clientId: vaultId || envId,
+      clientSecret: vaultSecret || envSecret,
+      source: "none",
+      configured: false,
+      clientIdMasked: vaultId || envId ? maskSecret(vaultId || envId) : "",
+    };
+  }
+
+  setGitHubOAuthConfig(clientId: string, clientSecret: string) {
+    this.data.githubOAuth = {
+      clientId: clientId.trim(),
+      clientSecret: clientSecret.trim(),
+    };
+    this.saveToDisk();
+    return this.getGitHubOAuthConfig();
+  }
+
+  clearGitHubOAuthConfig() {
+    this.data.githubOAuth = { clientId: "", clientSecret: "" };
+    this.saveToDisk();
+    return this.getGitHubOAuthConfig();
   }
 }
 
@@ -759,16 +824,18 @@ export async function handleChatStreamRequest(
   const estimatedPromptTokens = estimateConversationTokens(messages);
   let receivedAnyChunk = false;
   let waitSeconds = 0;
+  let pacingActive = false;
 
   sendSse(res, {
     type: "status",
     message: `Connecting to ${modelId || "model"}...`,
   });
 
-  // Keep Cloud Run / reverse proxies from closing idle SSE streams while providers cold-start or think
+  // Keep Cloud Run / reverse proxies from closing idle SSE streams while waiting for RPM window or upstream cold-starts
   const keepaliveTimer = setInterval(() => {
     if (res.writableEnded || abortController.signal.aborted) return;
     res.write(": keepalive\n\n");
+    if (pacingActive) return;
     waitSeconds += 3;
     if (!receivedAnyChunk && waitSeconds >= 3) {
       const hint =
@@ -783,6 +850,7 @@ export async function handleChatStreamRequest(
   }, 3000);
 
   try {
+    pacingActive = true;
     await aiRateLimiter.waitAndReserve(
       settings,
       mode,
@@ -790,6 +858,18 @@ export async function handleChatStreamRequest(
       abortController.signal,
       statusMsg => sendSse(res, { type: "status", message: statusMsg })
     );
+    pacingActive = false;
+    waitSeconds = 0;
+
+    const handleWaitStatus = (msg: string | null) => {
+      if (msg) {
+        pacingActive = true;
+        sendSse(res, { type: "status", message: msg });
+      } else {
+        pacingActive = false;
+        waitSeconds = 0;
+      }
+    };
 
     let actualTokens = 0;
     const handleDelta = (text: string) => {
@@ -823,6 +903,7 @@ export async function handleChatStreamRequest(
         signal: abortController.signal,
         onDelta: handleDelta,
         onReasoning: handleReasoning,
+        onWaitStatus: handleWaitStatus,
       });
     } else {
       const baseUrl = getProviderBaseUrl(provider, vault.customBaseUrl);
@@ -836,6 +917,7 @@ export async function handleChatStreamRequest(
         validateUrl,
         onDelta: handleDelta,
         onReasoning: handleReasoning,
+        onWaitStatus: handleWaitStatus,
       });
     }
 
@@ -856,6 +938,50 @@ export async function handleChatStreamRequest(
   }
 }
 
+async function waitForRateLimitReset(
+  waitMs: number,
+  reasonPrefix: string,
+  signal: AbortSignal,
+  onWaitStatus?: (message: string | null) => void
+) {
+  let remainingMs = Math.max(1000, waitMs);
+  while (remainingMs > 0) {
+    if (signal.aborted) {
+      throw new Error("Request cancelled.");
+    }
+    const seconds = Math.ceil(remainingMs / 1000);
+    onWaitStatus?.(`${reasonPrefix} — resuming in ${seconds}s...`);
+    const sleepMs = Math.min(1000, remainingMs);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, sleepMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error("Request cancelled."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    remainingMs -= sleepMs;
+  }
+  onWaitStatus?.(null);
+}
+
+function parseRetryAfterMs(headerVal: string | null, defaultMs = 60_000): number {
+  if (!headerVal) return defaultMs;
+  const trimmed = headerVal.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(120_000, Math.ceil(sec * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(120_000, Math.max(1000, dateMs - Date.now()));
+  }
+  return defaultMs;
+}
+
 async function streamGoogleCompletion(opts: {
   apiKey: string;
   modelId: string;
@@ -864,8 +990,9 @@ async function streamGoogleCompletion(opts: {
   signal: AbortSignal;
   onDelta: (text: string) => void;
   onReasoning?: (text: string) => void;
+  onWaitStatus?: (message: string | null) => void;
 }): Promise<number> {
-  const { apiKey, modelId, messages, settings, signal, onDelta, onReasoning } = opts;
+  const { apiKey, modelId, messages, settings, signal, onDelta, onReasoning, onWaitStatus } = opts;
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
@@ -931,33 +1058,51 @@ async function streamGoogleCompletion(opts: {
     config.thinkingConfig = { thinkingBudget: budgetMap[settings.reasoningLevel] };
   }
 
-  const stream = await ai.models.generateContentStream({
-    model: cleanModel,
-    contents,
-    config,
-  });
-
   let totalText = "";
   let totalTokens = 0;
 
-  for await (const chunk of stream) {
-    if (signal.aborted) break;
-    const candidateParts = (chunk as any)?.candidates?.[0]?.content?.parts;
-    if (Array.isArray(candidateParts) && onReasoning) {
-      for (const part of candidateParts) {
-        if (part?.thought && typeof part.text === "string" && part.text) {
-          onReasoning(part.text);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let emitted = false;
+    try {
+      const stream = await ai.models.generateContentStream({
+        model: cleanModel,
+        contents,
+        config,
+      });
+
+      for await (const chunk of stream) {
+        if (signal.aborted) break;
+        const candidateParts = (chunk as any)?.candidates?.[0]?.content?.parts;
+        if (Array.isArray(candidateParts) && onReasoning) {
+          for (const part of candidateParts) {
+            if (part?.thought && typeof part.text === "string" && part.text) {
+              emitted = true;
+              onReasoning(part.text);
+            }
+          }
+        }
+        const text = chunk.text;
+        if (text) {
+          emitted = true;
+          totalText += text;
+          onDelta(text);
+        }
+        const meta = chunk.usageMetadata;
+        if (meta?.totalTokenCount) {
+          totalTokens = meta.totalTokenCount;
         }
       }
-    }
-    const text = chunk.text;
-    if (text) {
-      totalText += text;
-      onDelta(text);
-    }
-    const meta = chunk.usageMetadata;
-    if (meta?.totalTokenCount) {
-      totalTokens = meta.totalTokenCount;
+      break;
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      const is429 = !emitted && attempt < 2 && /\b429\b|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(msg);
+      if (!is429) throw err;
+      await waitForRateLimitReset(
+        60_000,
+        "Provider RPM rate limit reached (HTTP 429)",
+        signal,
+        onWaitStatus
+      );
     }
   }
 
@@ -977,8 +1122,9 @@ async function streamOpenAiCompatibleCompletion(opts: {
   validateUrl: (raw: string) => Promise<URL>;
   onDelta: (text: string) => void;
   onReasoning?: (text: string) => void;
+  onWaitStatus?: (message: string | null) => void;
 }): Promise<number> {
-  const { apiKey, baseUrl, modelId, messages, settings, signal, validateUrl, onDelta, onReasoning } = opts;
+  const { apiKey, baseUrl, modelId, messages, settings, signal, validateUrl, onDelta, onReasoning, onWaitStatus } = opts;
   const endpoint = `${baseUrl}/chat/completions`;
   await validateUrl(endpoint);
 
@@ -1011,18 +1157,8 @@ async function streamOpenAiCompatibleCompletion(opts: {
     return body;
   };
 
-  let upstream = await fetch(endpoint, {
-    method: "POST",
-    signal,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(buildPayload(true)),
-  });
-
-  if (upstream.status === 400) {
-    // Some NVIDIA NIM / OpenAI-compatible models reject reasoning_effort, chat_template_kwargs, or stream_options
+  let upstream!: globalThis.Response;
+  for (let attempt = 0; attempt < 3; attempt++) {
     upstream = await fetch(endpoint, {
       method: "POST",
       signal,
@@ -1030,8 +1166,34 @@ async function streamOpenAiCompatibleCompletion(opts: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(buildPayload(false)),
+      body: JSON.stringify(buildPayload(true)),
     });
+
+    if (upstream.status === 400) {
+      // Some NVIDIA NIM / OpenAI-compatible models reject reasoning_effort, chat_template_kwargs, or stream_options
+      upstream = await fetch(endpoint, {
+        method: "POST",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(buildPayload(false)),
+      });
+    }
+
+    if (upstream.status === 429 && attempt < 2) {
+      const retryMs = parseRetryAfterMs(upstream.headers.get("retry-after"), 60_000);
+      await upstream.body?.cancel().catch(() => {});
+      await waitForRateLimitReset(
+        retryMs,
+        "Provider RPM rate limit reached (HTTP 429)",
+        signal,
+        onWaitStatus
+      );
+      continue;
+    }
+    break;
   }
 
   if (!upstream.ok) {
